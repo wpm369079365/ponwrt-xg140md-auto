@@ -245,7 +245,8 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
-          bash ../scripts/check-build.sh .config "../.github/required-packages.txt" "$WED_MODE"
+          bash ../scripts/check-build.sh .config "../.github/required-packages.txt" "$WED_MODE" \
+            target/linux/airoha/an7581/config-6.18
 
       - name: Download sources
         working-directory: src

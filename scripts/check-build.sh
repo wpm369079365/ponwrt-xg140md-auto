@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # 校验 make defconfig 后的 .config：关键包齐全 + dnsmasq-full/nftset/DHCPv4 + MaoFan + WED 状态
-# 用法: bash scripts/check-build.sh <.config> <required-packages.txt> < wed-on|off >
+# 用法: bash scripts/check-build.sh <.config> <required-packages.txt> <on|off> [内核 config-6.18]
+# 注意：NET_AIROHA_SOC_WED 是内核 Kconfig 符号，不会保留在顶层 OpenWrt .config 中，
+#       必须从 target/linux/airoha/an7581/config-6.18 校验其开关状态。
 set -euo pipefail
 
 CFG="$1"
 LIST="$2"
 WED_MODE="${3:-on}"
+KCFG="${4:-}"
 [ -f "$CFG" ] || { echo "::error::缺少 $CFG"; exit 1; }
 [ -f "$LIST" ] || { echo "::error::缺少 $LIST"; exit 1; }
 
@@ -60,12 +63,16 @@ case "$WED_MODE" in
   *) WED_MODE="on" ;;
 esac
 
-if [ "$WED_MODE" = "off" ]; then
-  grep -q '^# CONFIG_NET_AIROHA_SOC_WED is not set$' "$CFG" || {
-    echo "::error::无无线机型应关闭 CONFIG_NET_AIROHA_SOC_WED"; BAD="$BAD NET_AIROHA_SOC_WED"; }
+if [ -n "$KCFG" ] && [ -f "$KCFG" ]; then
+  if [ "$WED_MODE" = "off" ]; then
+    grep -q '^# CONFIG_NET_AIROHA_SOC_WED is not set$' "$KCFG" || {
+      echo "::error::无无线机型应在 $KCFG 中关闭 CONFIG_NET_AIROHA_SOC_WED"; BAD="$BAD NET_AIROHA_SOC_WED"; }
+  else
+    grep -q '^CONFIG_NET_AIROHA_SOC_WED=y$' "$KCFG" || {
+      echo "::error::无线机型应在 $KCFG 中启用 CONFIG_NET_AIROHA_SOC_WED"; BAD="$BAD NET_AIROHA_SOC_WED"; }
+  fi
 else
-  grep -q '^CONFIG_NET_AIROHA_SOC_WED=y$' "$CFG" || {
-    echo "::error::无线机型应启用 CONFIG_NET_AIROHA_SOC_WED"; BAD="$BAD NET_AIROHA_SOC_WED"; }
+  echo "::warning::未提供内核 config-6.18，跳过 WED 内核符号校验"
 fi
 
 if [ -n "$MISS" ]; then echo "::error::缺失:$MISS"; exit 1; fi
