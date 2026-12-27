@@ -217,12 +217,15 @@ jobs:
           # 改用 pbs05/ponwrt 已内置的 include/rust-package.mk（新 Rust 工具链）
           # 新工具链默认带 --offline 并要求 vendor tarball，而 pon_userspace 未提供 vendor，
           # 故覆盖 CARGO_PKG_ARGS 去掉 --offline，允许 Cargo 按 Cargo.lock 拉取 crates
+          # 动态链接 libstd-rust 需把 DEPENDS 从旧 RUST_ARCH_DEPENDS 改为 RUST_PKG_DEPENDS，
+          # 否则 apk 打包报 Package ... is missing dependencies for libstd-<hash>.so
           for mk in feeds/pon_userspace/airoha-pon-daemons/Makefile feeds/pon_userspace/airoha-ponctl/Makefile; do
             if [ -f "$mk" ]; then
               sed -i \
                 -e 's|^include \$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk$|include $(INCLUDE_DIR)/rust-package.mk|' \
                 -e '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
                 -e '/^include \$(INCLUDE_DIR)\/rust-package.mk$/a CARGO_PKG_ARGS := --locked' \
+                -e 's|\$(RUST_ARCH_DEPENDS)|$(RUST_PKG_DEPENDS)|g' \
                 "$mk"
               echo "✅ 已适配 Rust include: $mk"
               grep -n 'rust-package.mk' "$mk"
