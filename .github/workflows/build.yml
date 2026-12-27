@@ -15,6 +15,8 @@ name: Build PonWrt XG-140G-MD (主光猫)
 #      不删补丁，规避剥离导致的 991/992/998/999 依赖链断裂
 #   6. Release 清理用 gh release list --json + jq，不用 gh --jq --arg（gh 不支持该参数）
 #   7. 上游 SHA 只在 Release 创建成功后才体现在下一次定时判断中（body 记录）
+#   8. 2026-12-20 immortalwrt/packages 删除 lang/rust，需在 feeds update 后把 pon_userspace
+#      两个 Makefile 的 rust-package.mk include 改为 $(INCLUDE_DIR)/rust-package.mk，并启用 EXPERIMENTAL
 
 on:
   schedule:
@@ -209,6 +211,20 @@ jobs:
         working-directory: src
         run: |
           ./scripts/feeds update -a
+          # 2026-12-20 immortalwrt/packages 提交 3a9f8b5d 删除 lang/rust（rust: remove the Rust toolchain），
+          # 上游 pbs05/openwrt-pon-userspace 两个 Makefile 仍 include 旧路径 rust-package.mk，
+          # 导致 feeds 收集失败 + 编译报 No rule to make target .../rust-package.mk。
+          # 改用 pbs05/ponwrt 已内置的 include/rust-package.mk（新 Rust 工具链）
+          for mk in feeds/pon_userspace/airoha-pon-daemons/Makefile feeds/pon_userspace/airoha-ponctl/Makefile; do
+            if [ -f "$mk" ]; then
+              sed -i \
+                -e 's|^include \$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk$|include $(INCLUDE_DIR)/rust-package.mk|' \
+                -e '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
+                "$mk"
+              echo "✅ 已适配 Rust include: $mk"
+              grep -n 'rust-package.mk' "$mk"
+            fi
+          done
           ./scripts/feeds install -a
 
       - name: Configure ${{ env.DEVICE_NAME }}
@@ -226,7 +242,9 @@ jobs:
             bash ../scripts/patch-xg140md-name.sh .
           fi
 
-          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' > .config.ci
+          # EXPERIMENTAL=y 使上游 Kconfig 启用内置预编译 Rust 工具链
+          # （USE_RUST_PREBUILT / USE_RUST_TOOLCHAIN 默认 y），供 pon_userspace 的 Rust 包编译
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\nCONFIG_EXPERIMENTAL=y\n' > .config.ci
           ./scripts/kconfig.pl + + \
             configs/an7581.config configs/release.config .config.ci > .config.base
           ./scripts/kconfig.pl + .config.base "../${OVERLAY}" > .config
