@@ -1,0 +1,24 @@
+# XG-140G-MD (主光猫) 必需包；! 前缀表示禁止出现
+# Maofan 主题 4 包
+maofan-data
+maofan-stun
+luci-app-maofan
+luci-theme-maofan
+# DNS + DHCPv4 + nftset（HomeProxy GFWLIST 必需）
+dnsmasq-full
+# 主光猫 4 插件
+luci-app-ddns
+ddns-scripts
+ddns-scripts-services
+openlist
+luci-app-openlist
+vlmcsd
+luci-app-vlmcsd
+luci-app-homeproxy
+luci-i18n-homeproxy-zh-cn
+# 无无线设备禁止 WiFi 包
+!kmod-mt7915e
+!kmod-mt7916-firmware
+!wpad-openssl
+!luci-app-honk
+!tailscale

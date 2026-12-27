@@ -1,0 +1,341 @@
+name: Build PonWrt XG-140G-MD (主光猫)
+
+# 单机型自动构建模板（上游：pbs05/ponwrt）
+# - 每次构建自动拉取上游 master 最新提交（精确 SHA），叠加本仓库的插件/主题/修复
+# - 定时（北京 03:30 / UTC 19:30）对比最近 Release body 中的 upstream SHA，有更新才构建
+# - workflow_dispatch / push 总是构建，可指定 upstream_ref
+#
+# 已知坑规避：
+#   1. dnsmasq 必须 full（nftset + DHCPv4）：HomeProxy GFWLIST 模式靠 nftset 分流，
+#      基础版 dnsmasq (no-nftset) 会崩溃循环导致全屋 DNS 挂掉；odhcpd-ipv6only 无 DHCPv4
+#   2. files/ 必须用 cp -a 合并到上游 files/，不能 mv（否则套娃进 files/files/ 静默丢失）
+#   3. 脚本/UCI 默认值必须明文，禁止 base64 单行化（历史 commit 曾误写 base64 导致 exit 126）
+#   4. 上游 configs/an7581.config 默认所有设备 =y，CI 强制收敛成单机型，避免白编其它设备
+#   5. 无无线机型用上游原生 Kconfig 关掉 NET_AIROHA_SOC_WED（补丁栈有 IS_ENABLED 空实现），
+#      不删补丁，规避剥离导致的 991/992/998/999 依赖链断裂
+#   6. Release 清理用 gh release list --json + jq，不用 gh --jq --arg（gh 不支持该参数）
+#   7. 上游 SHA 只在 Release 创建成功后才体现在下一次定时判断中（body 记录）
+
+on:
+  schedule:
+    - cron: '30 19 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'pbs05/ponwrt ref (default: master)'
+        required: false
+        default: 'master'
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - '.github/required-packages.txt'
+      - 'configs/**'
+      - 'scripts/**'
+      - 'files/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-xg140md
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: pbs05/ponwrt
+  UPSTREAM_BRANCH: master
+  DEVICE_NAME: xg140md
+  DEVICE_MODEL: Nokia XG-140G-MD (UBI)
+  DEVICE_SYMBOL: CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi
+  OVERLAY: configs/xg140md.config
+  WED_MODE: "off"
+  TZ: Asia/Shanghai
+
+jobs:
+  resolve:
+    name: Resolve upstream HEAD
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_sha: ${{ steps.head.outputs.sha }}
+      upstream_date: ${{ steps.head.outputs.date }}
+    steps:
+      - id: head
+        run: |
+          set -euo pipefail
+          REF="${{ github.event.inputs.upstream_ref || env.UPSTREAM_BRANCH }}"
+          JSON=$(curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${REF}")
+          SHA=$(printf '%s' "$JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+          DATE=$(printf '%s' "$JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"]["committer"]["date"])')
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "upstream ${UPSTREAM_REPO}@${REF}: $SHA @ $DATE"
+
+  check-upstream:
+    name: Check upstream changes
+    runs-on: ubuntu-latest
+    needs: resolve
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "schedule" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "非定时任务（$EVENT），总是构建"
+            exit 0
+          fi
+          LAST=$(gh release view --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null \
+                 | grep -oE 'upstream: [0-9a-f]{40}' | head -1 | awk '{print $2}' || true)
+          if [ -z "$LAST" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "无历史 Release 记录，触发构建"
+          elif [ "$LAST" = "$NEW_SHA" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "上游无更新，跳过构建 ($NEW_SHA)"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "上游有更新: $LAST -> $NEW_SHA"
+          fi
+
+  build:
+    name: Build ${{ env.DEVICE_NAME }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    needs: [resolve, check-upstream]
+    if: ${{ needs.check-upstream.outputs.changed == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          docker rmi $(docker images -q) 2>/dev/null || true
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          for i in 1 2 3; do sudo apt-get update && break || sleep 10; done
+          for i in 1 2 3; do
+            sudo apt-get install -y --no-install-recommends \
+              asciidoc autoconf automake autopoint binutils bison build-essential \
+              bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+              gettext git g++-multilib gcc-multilib gperf help2man intltool \
+              libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+              libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+              libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+              python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+              qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+              uglifyjs unzip wget xmlto xxd zlib1g-dev zstd && break || sleep 10
+          done
+
+      - name: Clone upstream ${{ env.UPSTREAM_REPO }} (exact SHA)
+        env:
+          UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf src && mkdir src && cd src
+          git init -q
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --depth=1 upstream "$UPSTREAM_SHA"
+          git checkout -q FETCH_HEAD
+          echo "UPSTREAM_SHA=$(git rev-parse HEAD)"
+          git log --oneline -1
+          test -f configs/an7581.config && test -f configs/release.config || {
+            echo "::error::上游 configs/ 结构变化，请检查 build.yml"; exit 1; }
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: src/dl
+          key: ponwrt-dl-${{ env.DEVICE_NAME }}-${{ hashFiles('configs/*.config', 'scripts/*.sh') }}
+          restore-keys: |
+            ponwrt-dl-${{ env.DEVICE_NAME }}-
+            ponwrt-dl-
+
+      - name: Inject MaoFan theme + Mr.W branding
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b main https://github.com/huladabang/luci-theme-maofan.git maofan-src
+          mkdir -p src/package/custom
+          for mpkg in luci-theme-maofan luci-app-maofan maofan-data maofan-stun; do
+            rm -rf "src/package/custom/$mpkg"
+            test -f "maofan-src/packages/$mpkg/Makefile" || {
+              echo "::error::MaoFan 包缺失或结构变化: $mpkg"; exit 1; }
+            cp -r "maofan-src/packages/$mpkg" "src/package/custom/$mpkg"
+            echo "✅ 已注入 MaoFan 包: $mpkg"
+          done
+          rm -rf maofan-src/.git
+
+          # 仪表盘顶部型号名统一为 Mr.W
+          DASH="src/package/custom/luci-app-maofan/htdocs/luci-static/resources/maofan/dashboard.js"
+          if [ -f "$DASH" ]; then
+            sed -i "s/'mf-model', 'OpenWrt'/'mf-model', 'Mr.W'/" "$DASH"
+            sed -i "s/var modelName = (s.board && s.board.model) || 'OpenWrt';/var modelName = 'Mr.W';/" "$DASH"
+          fi
+          # 默认 hostname / 时区
+          CFG="src/package/base-files/files/bin/config_generate"
+          sed -i "s/option timezone.*/option timezone 'CST-8'/" "$CFG"
+          sed -i "s/option zonename.*/option zonename 'Asia\/Shanghai'/" "$CFG"
+          sed -i "s/hostname='ImmortalWrt'/hostname='Mr.W'/; s/hostname='OpenWrt'/hostname='Mr.W'/" "$CFG"
+          grep -q "hostname='Mr.W'" "$CFG" || echo "::warning::config_generate 未匹配 hostname 默认值"
+          echo "✅ Mr.W 品牌与 Asia/Shanghai 时区已注入"
+
+      - name: Merge files/ and verify plain text
+        run: |
+          set -euo pipefail
+          # ⚠ 必须用 cp -a 合并到上游已有 files/，绝不能用 mv（套娃坑 2026-12-24）
+          mkdir -p src/files
+          cp -a files/. src/files/
+          # 防 base64 陷阱（2026-12-11）：uci-defaults 脚本必须明文且以 #! 或 # 开头
+          for f in files/etc/uci-defaults/*; do
+            [ -f "$f" ] || continue
+            head -n 1 "$f" | grep -qE '^#!' || { echo "::error::$f 不是明文 shell 脚本（疑似 base64 化）"; exit 1; }
+            wc -l "$f"
+          done
+          echo "✅ files/ 已合并: $(find src/files -type f | sort | tr '\n' ' ')"
+
+      - name: Install feeds
+        working-directory: src
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure ${{ env.DEVICE_NAME }}
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ "$WED_MODE" = "off" ]; then
+            # 无无线机型：上游 990-02 原生提供 IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED) 空实现，
+            # 直接在内核配置里关闭 WED 即可，无需剥离任何补丁（规避 991/992/998 依赖链）
+            sed -i 's/^CONFIG_NET_AIROHA_SOC_WED=y$/# CONFIG_NET_AIROHA_SOC_WED is not set/' \
+              target/linux/airoha/an7581/config-6.18
+            echo "✅ 已关闭 CONFIG_NET_AIROHA_SOC_WED（保留补丁栈完整性）"
+          fi
+          if [ "${{ env.DEVICE_NAME }}" = "xg140md" ]; then
+            bash ../scripts/patch-xg140md-name.sh .
+          fi
+
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' > .config.ci
+          ./scripts/kconfig.pl + + \
+            configs/an7581.config configs/release.config .config.ci > .config.base
+          ./scripts/kconfig.pl + .config.base "../${OVERLAY}" > .config
+          rm -f .config.base .config.ci
+          # 动态收敛设备单选：无论上游新增多少机型，只编本仓库这一台
+          python3 ../scripts/limit-devices.py .config "$DEVICE_SYMBOL"
+          make defconfig
+          echo "===== 设备单选 ====="
+          grep -E '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config
+          echo "===== 关键包 ====="
+          grep -E '^CONFIG_PACKAGE_(dnsmasq-full|luci-theme-maofan|luci-app-maofan|maofan-data|maofan-stun|ddns-scripts|luci-app-ddns|openlist|luci-app-openlist|vlmcsd|luci-app-vlmcsd|luci-app-homeproxy|kmod-mt7915e|airoha-en7581-mt7916-npu-firmware)=y$' .config || true
+          echo "===== WED / nftset ====="
+          grep -E '^CONFIG_(NET_AIROHA_SOC_WED|PACKAGE_dnsmasq_full_nftset|PACKAGE_dnsmasq_full_dhcp)=' .config || true
+
+      - name: Verify required packages
+        working-directory: src
+        run: |
+          set -euo pipefail
+          bash ../scripts/check-build.sh .config "../.github/required-packages.txt" "$WED_MODE"
+
+      - name: Download sources
+        working-directory: src
+        run: make download -j"$(nproc)"
+
+      - name: Build firmware
+        working-directory: src
+        run: |
+          set -o pipefail
+          if ! make -j"$(nproc)"; then
+            echo "===== retry single-threaded verbose ====="
+            make -j1 V=s 2>&1 | tee build_error.log | tail -100
+            grep -E "Error [0-9]+|error:|undefined reference" build_error.log | tail -30 || true
+            exit 1
+          fi
+
+      - name: Organize output
+        if: success()
+        working-directory: src
+        env:
+          UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+          UPSTREAM_DATE: ${{ needs.resolve.outputs.upstream_date }}
+        run: |
+          set -euo pipefail
+          cd bin/targets/airoha/an7581
+          rm -rf packages profiles
+          for f in $(ls | grep -vE 'sha256sums|build-info' 2>/dev/null || true); do
+            ext="${f##*.}"; base="${f%.*}"
+            mv "$f" "${base}.${DEVICE_NAME}.${ext}"
+          done
+          sha256sum -- * > sha256sums.txt || true
+          printf 'device: %s\nupstream: %s\nupstream-date: %s\n' \
+            "$DEVICE_NAME" "$UPSTREAM_SHA" "$UPSTREAM_DATE" > build-info.txt
+          ls -lh
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ env.DEVICE_NAME }}
+          path: src/bin/targets/airoha/an7581/
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    runs-on: ubuntu-24.04
+    needs: [resolve, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: false
+
+      - name: Create release
+        env:
+          UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+          UPSTREAM_DATE: ${{ needs.resolve.outputs.upstream_date }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find dist -type f ! -name "build-info.txt" -exec cp {} out/ \;
+          cd out
+          sha256sum -- * > sha256sums.txt || true
+          TAG="v$(date -u '+%Y.%m.%d-%H%M')"
+          NOTES=$(cat <<EOF
+          自动构建：XG-140G-MD (主光猫)（上游 ${UPSTREAM_REPO} 最新源码）
+
+          device: ${DEVICE_NAME} (${DEVICE_MODEL})
+          upstream: ${UPSTREAM_SHA}
+          upstream-date: ${UPSTREAM_DATE}
+
+                    机型：Nokia XG-140G-MD（UBI，无无线），作为主光猫使用
+          插件：DDNS / OpenList / KMS(vlmcsd) / HomeProxy，Maofan 主题（Mr.W）
+          基础：dnsmasq-full（DHCPv4+nftset，HomeProxy GFWLIST 模式必需）、有线 PPE/NPU 硬件加速
+          无无线：已通过原生 Kconfig 关闭 NET_AIROHA_SOC_WED，保留上游补丁栈完整
+          EOF
+          )
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "${DEVICE_MODEL} ${TAG}" --notes "$NOTES" *
+
+      - name: Keep latest 3 releases
+        run: |
+          set -euo pipefail
+          # gh --jq 只接受单个 filter，不支持 --jq --arg（历史踩坑），改用 jq 管道
+          KEEP=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,createdAt \
+            | jq -r 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName')
+          for tag in $KEEP; do
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          done
